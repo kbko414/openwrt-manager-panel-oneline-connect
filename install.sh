@@ -108,6 +108,7 @@ uci set network.lan.proto='static'
 uci set network.lan.ipaddr="$LAN_IP/24"
 uci -q del network.lan.netmask || true
 uci set network.wan.proto='dhcp'
+uci set network.wan.defaultroute='1'
 uci commit network
 uci set dhcp.lan.interface='lan'
 uci set dhcp.lan.start='100'
