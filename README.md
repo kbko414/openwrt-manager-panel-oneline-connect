@@ -1,7 +1,8 @@
-# KBKO OpenWrt Setup — one line
+# KBKO OpenWrt Setup — one line, အကုန်လုံး
 
-OpenWrt router ကို KBKO panel (https://router.kxant.net) နဲ့ ချိတ်ဖို့
-SSH ဝင်ပြီး တစ်ကြောင်းတည်း ရိုက်ရုံပါပဲ ဆရာ။
+OpenWrt router တစ်ခုလုံး setup ကို SSH ဝင်ပြီး တစ်ကြောင်းတည်းနဲ့
+ပြီးအောင် လုပ်ပေးတဲ့ script ပါ ဆရာ။ ထပ်ခါထပ်ခါ run လည်း ရပါတယ်
+(အဟောင်းကို အစားထိုးတာမို့ နှစ်ထပ် မဖြစ်ပါ)။
 
 ## သုံးနည်း
 
@@ -17,25 +18,44 @@ ssh root@192.168.2.1
 wget -qO- https://raw.githubusercontent.com/kbko414/openwrt-manager-panel-oneline-connect/main/install.sh | sh
 ```
 
-`DONE` ပြလာရင် ပြီးပါပြီ။ Panel ဖွင့်ပါ — https://router.kxant.net
+Script က မေးတာတွေ ဖြေပေးပါ ဆရာ —
+
+1. WiFi နာမည် (default `win room`) + password
+   (password အလွတ်ထားရင် အဟောင်းပဲ ဆက်သုံးမယ်)
+2. Gaming WiFi နာမည် (default `win gaming`) + password + band (2g/5g/both)
+3. SQM ဖွင့်မလား (default မဖွင့်ပါ)
+4. AmneziaWG `.conf` file စာသားကို paste လုပ်ပြီး **Ctrl-D** နှိပ်ပါ။
+   VPN အဟောင်း ဆက်သုံးချင်ရင် ဘာမှ paste မလုပ်ဘဲ Ctrl-D ပဲ နှိပ်ပါ။
+
+`DONE` ပြလာရင် ပြီးပါပြီ။ Panel — https://router.kxant.net
 
 ## ဘာတွေ လုပ်ပေးလဲ
 
-1. Panel ရဲ့ SSH public key ကို router ထဲ ထည့်ပေးတယ်
-   (public key ပဲမို့ GitHub မှာ တင်ထားလည်း လုံခြုံပါတယ်)
-2. Firewall rule `kbko-panel-ssh` ထည့်ပေးတယ် —
-   VPN tunnel ဘက်က panel server တစ်ခုတည်းကပဲ router SSH ဝင်လို့ရမယ်။
-   Internet က တခြားသူ ဝင်လို့ မရပါ။
-3. ပြီးရင် key + rule ရှိမရှိ ပြန်စစ်ပြီး VPN tunnel တက်မတက် ပြောပြတယ်။
+- Hostname + Myanmar timezone
+- LAN `192.168.2.1/24`၊ WAN DHCP (ZTE က dial ပြီးသား၊ PPPoE မလို)
+- AmneziaWG package မရှိရင် တင်ပေးတယ် (25.12.5 ath79/generic သာ)
+- VPN interface `awg` — paste လုပ်တဲ့ conf ကနေ ဆောက်တယ်၊
+  **keepalive 25** (tunnel မတစ်အောင်) + MTU 1280
+- Firewall zone `vpn` + lan→vpn forwarding + flow offloading
+- WiFi `win room` = VPN ထွက်တယ်
+- WiFi `win gaming` = VPN မပါ၊ Myanmar line တိုက်ရိုက်
+  (gaming + banking app အတွက်၊ `192.168.3.1/24` policy routing)
+- Panel ချိတ်ဖို့ SSH key + firewall rule `kbko-panel-ssh`
+  (panel server တစ်ခုတည်းကပဲ ဝင်လို့ရမယ်)
+- SQM ရွေးရင် 13.5/13.5 Mbps (flow offloading ပိတ်သွားမယ်)
+- Run တိုင်း config backup ကို `/etc/kbko-backup-<date>` မှာ သိမ်းတယ်
+
+## လုံခြုံရေး
+
+VPN private key နဲ့ WiFi password တွေကို run တဲ့အချိန်မှာပဲ
+ရိုက်ထည့်/paste လုပ်ရတာပါ။ Script ထဲမှာရော GitHub ပေါ်မှာရော
+လျှို့ဝှက်ချက် တစ်ခုမှ မပါပါ။
 
 ## သိထားရန်
 
-- ထပ်ခါထပ်ခါ run လည်း ရပါတယ် — key/rule အဟောင်းကို အစားထိုးတာမို့
-  နှစ်ထပ် မဖြစ်ပါ။
-- Run တိုင်း firewall config ကို `/etc/config/firewall.kbko-bak-<date>`
-  အဖြစ် backup အရင် သိမ်းပါတယ်။
-- ဒီ script က firmware မတင်ပါ၊ WiFi / LAN / WAN / VPN config ကို
-  မထိပါ။ AmneziaWG interface နဲ့ `vpn` firewall zone ရှိပြီးမှ
-  run ရပါမယ် — မရှိရင် error ပြပြီး ဘာမှ မပြောင်းပါ။
-- `[warn] VPN tunnel ... NOT reachable` ပြရင် tunnel ကျနေတာပါ။
-  Router မှာ `ifup awg` ရိုက်ပြီး ပြန်စမ်းပါ။
+- မီးပျက်ပြီး router ပြန်တက်ရင် အကုန် အလိုအလျောက် ပြန်တက်ပါတယ်။
+  Cmd ပြန်ရိုက်စရာ မလိုပါ။
+- LAN IP ပြောင်းသွားရင် SSH ပြတ်သွားပါမယ်။
+  `ssh root@192.168.2.1` နဲ့ ပြန်ဝင်ပါ။
+- `WARN: VPN tunnel not reachable` ပြရင် `awg show` နဲ့
+  `logread | grep -i awg` စစ်ပါ။
