@@ -278,6 +278,14 @@ for r in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-
 done
 
 # main WiFi: rename/rekey every existing lan AP iface; create if none
+# blank password keeps existing key; an iface with NO key (open WiFi, e.g.
+# factory 5GHz) inherits the key from another lan iface - never leave open.
+if [ -z "$WIFI_KEY" ]; then
+	for sec in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([^.=]*\)\.network='lan'$/\1/p"); do
+		k=$(uci -q get "wireless.$sec.key" || true)
+		[ -n "$k" ] && { WIFI_KEY="$k"; break; }
+	done
+fi
 main_found=0
 for sec in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([^.=]*\)\.network='lan'$/\1/p"); do
 	main_found=1
