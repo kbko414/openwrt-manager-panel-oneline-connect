@@ -42,6 +42,9 @@ Script က မေးတာတွေ ဖြေပေးပါ ဆရာ —
   (gaming + banking app အတွက်၊ `192.168.3.1/24` policy routing)
 - Panel ချိတ်ဖို့ SSH key + firewall rule `kbko-panel-ssh`
   (panel server တစ်ခုတည်းကပဲ ဝင်လို့ရမယ်)
+- **awg watchdog** — ၂ မိနစ်တစ်ခါ စစ်တယ်၊ handshake ၁၈၀ စက္ကန့်ထက်
+  ကြာနေရင် endpoint ပြန် resolve လုပ်ပြီး tunnel အလိုအလျောက် restart
+  လုပ်ပေးတယ် (လက်နဲ့ Restart နှိပ်စရာ မလိုတော့ပါ)
 - SQM ရွေးရင် 13.5/13.5 Mbps (flow offloading ပိတ်သွားမယ်)
 - Run တိုင်း config backup ကို `/etc/kbko-backup-<date>` မှာ သိမ်းတယ်
 
