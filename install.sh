@@ -10,8 +10,9 @@
 #   - firewall zone vpn + lan->vpn forwarding, software flow offloading
 #   - WiFi "win room" (VPN) + "win gaming" (direct Myanmar line, policy routing)
 #   - panel link: SSH public key + firewall rule kbko-panel-ssh
-#   - awg watchdog v2: endpoint IP pinning, WAN host-route, NTP sync,
-#     cron 2min + @reboot + WAN hotplug (power-restore proof)
+#   - awg watchdog v3: endpoint IP pinning, WAN host-route, NTP sync,
+#     cron 2min + rc.local boot run + WAN hotplug, stale-NAT escalation
+#     ifdown/ifup + listen_port rotation (power-restore proof)
 #   - optional SQM 13.5/13.5 Mbps (off by default; conflicts with flow offloading)
 # Secrets (VPN private key, WiFi passwords) are typed/pasted at run time only.
 # Nothing secret is stored in this script or on GitHub.
@@ -389,36 +390,45 @@ esac
 # ---------- awg watchdog (auto-restart stale tunnel) ----------
 cat > /usr/sbin/kbko-awg-watchdog <<'WATCHDOG'
 #!/bin/sh
-# KBKO AmneziaWG watchdog v2 - boot/power-restore resilient.
-# Run by cron every 2 min, @reboot, and WAN hotplug.
-#
-# Why v1 failed after every power cut:
-#  1. Router boots faster than the ZTE ONT. awg starts before WAN DHCP,
-#     endpoint hostname (awg-sg.kxant.org) cannot resolve, netifd gives up.
-#  2. Default route points into the dead tunnel, so DNS/NTP/handshake
-#     packets themselves get blackholed (no endpoint host-route via WAN).
-#  3. Archer C6 has no RTC: clock resets at power loss, WireGuard replay
-#     protection silently rejects handshakes with old timestamps.
-# v2 fixes: endpoint pinned to IP in UCI (no DNS needed to bring tunnel up),
-# cached endpoint IP/hostname in /etc, endpoint /32 host-route via WAN,
-# NTP time sync via WAN before handshake, WAN-ready wait with retries,
-# endpoint set in-place (no ifdown/ifup DNS re-resolve), self-installs
-# cron + hotplug so one download+run is the whole fix.
-#
-# Install / fix now (router SSH, one line):
-#   wget -qO /usr/sbin/kbko-awg-watchdog https://raw.githubusercontent.com/kbko414/openwrt-manager-panel-oneline-connect/main/watchdog.sh && chmod +x /usr/sbin/kbko-awg-watchdog && /usr/sbin/kbko-awg-watchdog; echo done
+# KBKO AmneziaWG watchdog v3 - power-restore proof.
+# v2 failure 2026-12-30 (real power return, after simulated ifdown test passed):
+#   Router sent valid handshake initiations every ~5s, SG server received them
+#   and sent responses (tcpdump + amneziawg-go debug log), but handshake never
+#   completed: response blackholed on return path / stale NAT-conntrack mapping
+#   (same external source port kept alive by the 5s retries).
+#   v2 only re-set the endpoint in-place and only ifdown/ifup when the link was
+#   missing, so it kept the same socket/source port forever and never recovered.
+# v3 fixes:
+#   1. Escalation: attempt 1 in-place endpoint set; attempt 2+ full ifdown/ifup
+#      (new socket + new NAT mapping); attempt 4+ rotate listen_port + ifup.
+#   2. No @reboot crontab line (BusyBox crond does not support it): boot run via
+#      /etc/rc.local + WAN hotplug + cron every 2 min. Old @reboot line removed.
+#   3. Clock sync retried every attempt until sane (v2 skipped it if WAN was
+#      not ready on attempt 1), two NTP IPs, host-routed via WAN.
+#   4. Stale lock breaking (v2 lock could wedge cron forever after a kill).
+#   5. handshake age guard: negative age (clock stepped back) is NOT fresh.
+#   6. Data proof by RX delta during the check, not absolute rx>0.
+#   7. Pinned endpoint IP trusted first; hostname re-resolve only as last resort.
 IFACE="${KBKO_AWG_IFACE:-awg}"
 MAX_AGE="${KBKO_AWG_MAX_AGE:-180}"
 LOCK=/tmp/kbko-awg-watchdog.lock
 CACHE_IP=/etc/kbko-awg-endpoint-ip
 CACHE_HOST=/etc/kbko-awg-endpoint-host
 DNS_IP=1.1.1.1
-NTP_IP=162.159.200.1
+NTP_IPS="162.159.200.1 216.239.35.0"
 
 log() { logger -t kbko-awg-watchdog "$*" 2>/dev/null; echo "[kbko-awg-watchdog] $*"; }
 is_ip() { case "$1" in ''|*[!0-9.]*) return 1;; *.*.*.*) return 0;; *) return 1;; esac; }
 
-mkdir "$LOCK" 2>/dev/null || exit 0
+# lock with stale breaking: a killed run must not wedge cron forever
+if ! mkdir "$LOCK" 2>/dev/null; then
+	now=$(date +%s); mtime=$(date -r "$LOCK" +%s 2>/dev/null || echo 0)
+	if [ $((now - mtime)) -gt 600 ]; then
+		rmdir "$LOCK" 2>/dev/null; mkdir "$LOCK" 2>/dev/null || exit 0
+	else
+		exit 0
+	fi
+fi
 trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
 
 uci -q get "network.$IFACE.proto" >/dev/null 2>&1 || exit 0
@@ -427,25 +437,32 @@ command -v awg >/dev/null 2>&1 && TOOL=awg
 [ -z "$TOOL" ] && command -v wg >/dev/null 2>&1 && TOOL=wg
 [ -n "$TOOL" ] || { log "no awg/wg tool"; exit 0; }
 
-# ---------- self-install: cron, @reboot, hotplug, sysupgrade ----------
 self_install() {
 	mkdir -p /etc/crontabs /etc/hotplug.d/iface
 	touch /etc/crontabs/root
+	# BusyBox crond has no @reboot: remove the dead v2 line
+	if grep -q '@reboot.*kbko-awg-watchdog' /etc/crontabs/root 2>/dev/null; then
+		sed -i '/@reboot.*kbko-awg-watchdog/d' /etc/crontabs/root
+	fi
 	grep -q 'kbko-awg-watchdog' /etc/crontabs/root 2>/dev/null || \
 		echo '*/2 * * * * /usr/sbin/kbko-awg-watchdog' >> /etc/crontabs/root
-	grep -q '@reboot.*kbko-awg-watchdog' /etc/crontabs/root 2>/dev/null || \
-		echo '@reboot sleep 45; /usr/sbin/kbko-awg-watchdog' >> /etc/crontabs/root
+	# boot run via rc.local (insert before exit 0)
+	touch /etc/rc.local
+	if ! grep -q 'kbko-awg-watchdog' /etc/rc.local 2>/dev/null; then
+		sed -i '/^exit 0/d' /etc/rc.local
+		echo '( sleep 45; /usr/sbin/kbko-awg-watchdog ) >/dev/null 2>&1 &' >> /etc/rc.local
+		echo 'exit 0' >> /etc/rc.local
+	fi
 	if [ ! -f /etc/hotplug.d/iface/98-kbko-awg-recover ]; then
 		cat > /etc/hotplug.d/iface/98-kbko-awg-recover <<'HOT'
 #!/bin/sh
-# WAN just came up (boot/power restore): recover awg now, don't wait for cron.
 case "$INTERFACE" in wan) ;; *) exit 0;; esac
 case "$ACTION" in ifup|ifupdate) ;; *) exit 0;; esac
 ( sleep 5; /usr/sbin/kbko-awg-watchdog ) >/dev/null 2>&1 &
 HOT
 		chmod 755 /etc/hotplug.d/iface/98-kbko-awg-recover
 	fi
-	for f in /usr/sbin/kbko-awg-watchdog /etc/crontabs/root \
+	for f in /usr/sbin/kbko-awg-watchdog /etc/crontabs/root /etc/rc.local \
 		/etc/hotplug.d/iface/98-kbko-awg-recover "$CACHE_IP" "$CACHE_HOST"; do
 		grep -qx "$f" /etc/sysupgrade.conf 2>/dev/null || echo "$f" >> /etc/sysupgrade.conf
 	done
@@ -463,13 +480,13 @@ latest_handshake() {
 	echo "$latest"
 }
 handshake_fresh() {
-	latest=$(latest_handshake); now=$(date +%s)
-	[ "$latest" -gt 0 ] && [ $((now - latest)) -le "$MAX_AGE" ]
+	latest=$(latest_handshake); now=$(date +%s); age=$((now - latest))
+	[ "$latest" -gt 0 ] && [ "$age" -ge 0 ] && [ "$age" -le "$MAX_AGE" ]
 }
 rx_bytes() { $TOOL show "$IFACE" transfer 2>/dev/null | awk '{s+=$3} END{print s+0}'; }
+clock_sane() { [ "$(date +%Y)" -ge 2026 ] 2>/dev/null; }
 
-if handshake_fresh; then
-	# healthy: keep cache warm so a later power cut can recover offline
+if handshake_fresh && clock_sane; then
 	for p in $(uci show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)=amneziawg_${IFACE}\$/\1/p"); do
 		h=$(uci -q get "network.$p.endpoint_host" || true)
 		is_ip "$h" && echo "$h" > "$CACHE_IP"
@@ -477,41 +494,79 @@ if handshake_fresh; then
 	exit 0
 fi
 
-# ---------- WAN gateway/device (must bypass the dead tunnel) ----------
 wan_gw=""; wan_dev=""
 get_wan() {
 	wan_gw=$(ifstatus wan 2>/dev/null | jsonfilter -e '@.route[@.target="0.0.0.0"].nexthop' 2>/dev/null | head -1)
 	wan_dev=$(ifstatus wan 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null | head -1)
 	if [ -z "$wan_gw" ] || [ -z "$wan_dev" ]; then
-		# fallback: main-table default NOT via awg
 		line=$(ip route show default 2>/dev/null | grep -v "dev $IFACE" | head -1)
 		wan_gw=$(echo "$line" | sed -n 's/.*via \([0-9.]*\).*/\1/p')
 		wan_dev=$(echo "$line" | sed -n 's/.*dev \([^ ]*\).*/\1/p')
 	fi
 	[ -n "$wan_gw" ] && [ -n "$wan_dev" ]
 }
-host_route() { # host_route <ip> : force via WAN, never into tunnel
+host_route() {
 	is_ip "$1" && [ -n "$wan_gw" ] && [ -n "$wan_dev" ] && \
 		ip route replace "$1/32" via "$wan_gw" dev "$wan_dev" 2>/dev/null
 }
 
 sync_time() {
-	# No RTC: wrong clock = WireGuard replay-reject. Sync via WAN by IP.
-	host_route "$NTP_IP"
-	if command -v timeout >/dev/null 2>&1; then
-		timeout 15 ntpd -n -q -p "$NTP_IP" >/dev/null 2>&1 || true
-	else
-		ntpd -n -q -p "$NTP_IP" >/dev/null 2>&1 || true
-	fi
+	clock_sane && return 0
+	for ip in $NTP_IPS; do
+		host_route "$ip"
+		if command -v timeout >/dev/null 2>&1; then
+			timeout 12 ntpd -n -q -p "$ip" >/dev/null 2>&1 || true
+		else
+			ntpd -n -q -p "$ip" >/dev/null 2>&1 || true
+		fi
+		clock_sane && break
+	done
 	log "clock now $(date '+%F %T')"
 }
 
-resolve_host() { # resolve_host <hostname> -> ip or empty (via WAN DNS)
+resolve_host() {
 	host_route "$DNS_IP"
 	nslookup "$1" "$DNS_IP" 2>/dev/null | awk '/^Address: /{a=$2} END{print a}'
 }
 
-# ---------- recovery attempts ----------
+peer_list() {
+	uci show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)=amneziawg_${IFACE}\$/\1/p"
+}
+
+# endpoint IP: pinned UCI IP first, cache second, DNS last resort (attempt>=5)
+endpoint_ip() { # $1=attempt
+	for p in $(peer_list); do
+		h=$(uci -q get "network.$p.endpoint_host" || true)
+		if is_ip "$h"; then echo "$h"; return 0; fi
+		[ -n "$h" ] && echo "$h" > "$CACHE_HOST"
+	done
+	c=$(cat "$CACHE_IP" 2>/dev/null || true)
+	if is_ip "$c" && [ "$1" -lt 5 ]; then echo "$c"; return 0; fi
+	saved=$(cat "$CACHE_HOST" 2>/dev/null || true)
+	if [ -n "$saved" ] && ! is_ip "$saved"; then
+		new=$(resolve_host "$saved")
+		if is_ip "$new"; then echo "$new" > "$CACHE_IP"; echo "$new"; return 0; fi
+	fi
+	is_ip "$c" && echo "$c"
+}
+
+restart_iface() { # $1=rotate_port(0/1)
+	ep=$(cat "$CACHE_IP" 2>/dev/null || true)
+	if [ "$1" = 1 ]; then
+		port=$((40000 + $(date +%s) % 20000))
+		uci set "network.$IFACE.listen_port=$port"
+		uci commit network
+		log "rotated listen_port=$port (fresh NAT mapping)"
+	fi
+	log "restarting $IFACE (new socket, endpoint pinned IP)"
+	ifdown "$IFACE" >/dev/null 2>&1 || true
+	sleep 3
+	get_wan && host_route "$ep"
+	ifup "$IFACE" >/dev/null 2>&1 || true
+	sleep 2
+	get_wan && host_route "$ep"
+}
+
 attempt=1
 while [ "$attempt" -le 6 ]; do
 	if ! get_wan; then
@@ -519,76 +574,60 @@ while [ "$attempt" -le 6 ]; do
 		sleep 20; attempt=$((attempt+1)); continue
 	fi
 	log "attempt $attempt: WAN gw $wan_gw dev $wan_dev"
-	[ "$attempt" = 1 ] && sync_time
+	sync_time
 
-	need_ifup=0
-	ip link show "$IFACE" >/dev/null 2>&1 || need_ifup=1
-
-	for p in $(uci show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)=amneziawg_${IFACE}\$/\1/p"); do
-		host=$(uci -q get "network.$p.endpoint_host" || true)
-		port=$(uci -q get "network.$p.endpoint_port" || true)
-		pub=$(uci -q get "network.$p.public_key" || true)
-		[ -n "$port" ] && [ -n "$pub" ] || continue
-		ep_ip=""
-		if is_ip "$host"; then
-			ep_ip="$host"; echo "$host" > "$CACHE_IP"
-			# re-resolve saved hostname in case server IP moved
-			saved_host=$(cat "$CACHE_HOST" 2>/dev/null || true)
-			if [ -n "$saved_host" ] && ! is_ip "$saved_host"; then
-				new_ip=$(resolve_host "$saved_host")
-				if is_ip "$new_ip" && [ "$new_ip" != "$ep_ip" ]; then
-					log "endpoint $saved_host moved $ep_ip -> $new_ip"
-					ep_ip="$new_ip"; echo "$ep_ip" > "$CACHE_IP"
-				fi
-			fi
-		else
-			[ -n "$host" ] && echo "$host" > "$CACHE_HOST"
-			ep_ip=$(resolve_host "$host")
-			if is_ip "$ep_ip"; then
-				echo "$ep_ip" > "$CACHE_IP"
-			else
-				ep_ip=$(cat "$CACHE_IP" 2>/dev/null || true)
-				log "endpoint $host unresolved, using cached IP $ep_ip"
-			fi
-			# pin IP in UCI: netifd ifup must never need DNS again
-			if is_ip "$ep_ip"; then
+	ep_ip=$(endpoint_ip "$attempt")
+	if is_ip "$ep_ip"; then
+		echo "$ep_ip" > "$CACHE_IP"
+		# pin in UCI so netifd ifup never needs DNS
+		for p in $(peer_list); do
+			h=$(uci -q get "network.$p.endpoint_host" || true)
+			if [ "$h" != "$ep_ip" ]; then
+				[ -n "$h" ] && ! is_ip "$h" && echo "$h" > "$CACHE_HOST"
 				uci set "network.$p.endpoint_host=$ep_ip"
 				uci commit network
-				log "pinned endpoint_host=$ep_ip (hostname saved in $CACHE_HOST)"
+				log "pinned endpoint_host=$ep_ip"
 			fi
-		fi
-		is_ip "$ep_ip" || { log "no endpoint IP available"; need_ifup=1; continue; }
+		done
 		host_route "$ep_ip"
-		if [ "$need_ifup" = 0 ]; then
-			$TOOL set "$IFACE" peer "$pub" endpoint "$ep_ip:$port" \
-				persistent-keepalive 25 2>/dev/null || need_ifup=1
-		fi
-	done
-
-	if [ "$need_ifup" = 1 ]; then
-		log "restarting $IFACE (endpoint already pinned to IP)"
-		ifdown "$IFACE" >/dev/null 2>&1 || true
-		sleep 2
-		get_wan && host_route "$(cat "$CACHE_IP" 2>/dev/null || true)"
-		ifup "$IFACE" >/dev/null 2>&1 || true
+	else
+		log "no endpoint IP available"
 	fi
 
+	if [ "$attempt" = 1 ] && ip link show "$IFACE" >/dev/null 2>&1 && is_ip "$ep_ip"; then
+		# gentle first: in-place endpoint set, keep session if it was just stale
+		for p in $(peer_list); do
+			port=$(uci -q get "network.$p.endpoint_port" || true)
+			pub=$(uci -q get "network.$p.public_key" || true)
+			[ -n "$port" ] && [ -n "$pub" ] && \
+				$TOOL set "$IFACE" peer "$pub" endpoint "$ep_ip:$port" \
+					persistent-keepalive 25 2>/dev/null || true
+		done
+	elif [ "$attempt" -ge 4 ]; then
+		restart_iface 1
+	else
+		# KEY v3 escalation: full restart breaks stale NAT/conntrack mapping
+		restart_iface 0
+	fi
+
+	rx_before=$(rx_bytes)
 	sleep 12
 	if handshake_fresh; then
-		# handshake alone is not proof: require data or server ping
 		srv=$(ip -4 addr show dev "$IFACE" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -1 | sed 's/\.[0-9]*$/.1/')
-		if { [ -n "$srv" ] && ping -c 2 -W 2 "$srv" >/dev/null 2>&1; } || [ "$(rx_bytes)" -gt 0 ]; then
+		rx_after=$(rx_bytes)
+		if { [ -n "$srv" ] && ping -c 2 -W 2 "$srv" >/dev/null 2>&1; } || \
+		   [ "$rx_after" -gt "$rx_before" ]; then
 			ip route show default 2>/dev/null | grep -q "dev $IFACE" || \
 				ip route replace default dev "$IFACE" 2>/dev/null || true
-			log "$IFACE recovered: handshake fresh + data flowing (rx $(rx_bytes))"
+			log "$IFACE recovered attempt $attempt: handshake fresh + data (rx $rx_before->$rx_after)"
 			exit 0
 		fi
 		log "handshake fresh but no data yet, retrying"
 	else
-		log "still no fresh handshake"
+		log "still no fresh handshake (attempt $attempt)"
 	fi
 	attempt=$((attempt+1))
-	sleep 15
+	sleep 8
 done
 log "$IFACE not recovered after 6 attempts (WAN/line/server down?)"
 exit 1
@@ -598,11 +637,19 @@ mkdir -p /etc/crontabs
 touch /etc/crontabs/root
 grep -q kbko-awg-watchdog /etc/crontabs/root || \
 	echo '*/2 * * * * /usr/sbin/kbko-awg-watchdog' >> /etc/crontabs/root
-grep -q '@reboot.*kbko-awg-watchdog' /etc/crontabs/root || \
-	echo '@reboot sleep 45; /usr/sbin/kbko-awg-watchdog' >> /etc/crontabs/root
+# BusyBox crond has no @reboot (v2 dead line): remove it, boot run via rc.local
+sed -i '/@reboot.*kbko-awg-watchdog/d' /etc/crontabs/root
+touch /etc/rc.local
+if ! grep -q 'kbko-awg-watchdog' /etc/rc.local 2>/dev/null; then
+	sed -i '/^exit 0/d' /etc/rc.local
+	echo '( sleep 45; /usr/sbin/kbko-awg-watchdog ) >/dev/null 2>&1 &' >> /etc/rc.local
+	echo 'exit 0' >> /etc/rc.local
+fi
 /etc/init.d/cron enable >/dev/null 2>&1 || true
 /etc/init.d/cron restart >/dev/null 2>&1 || true
-for f in /usr/sbin/kbko-awg-watchdog /etc/crontabs/root; do
+for f in /usr/sbin/kbko-awg-watchdog /etc/crontabs/root /etc/rc.local \
+	/etc/hotplug.d/iface/98-kbko-awg-recover /etc/kbko-awg-endpoint-ip \
+	/etc/kbko-awg-endpoint-host; do
 	grep -qx "$f" /etc/sysupgrade.conf 2>/dev/null || echo "$f" >> /etc/sysupgrade.conf
 done
 say "awg watchdog installed (cron every 2 min, restart if handshake > 180s)"
