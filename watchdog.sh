@@ -1,5 +1,25 @@
 #!/bin/sh
-# KBKO AmneziaWG watchdog v3 - power-restore proof.
+# KBKO AmneziaWG watchdog v4 - long upstream outage proof.
+# v3 failure 2026-12-31/2027-01-01 (main ZTE router on powerbank died, power
+#   returned hours later): SG received ZERO UDP from home - packets never left
+#   the Archer. v3 only restarted the awg interface; it never checked whether
+#   the WAN itself was healthy. After a long upstream death the Archer can sit
+#   on a stale DHCP lease / stale gateway ARP / stale host-route via the old
+#   gateway, so awg restarts send into a dead WAN. Manual Archer reboot fixed
+#   it because boot forces fresh WAN DHCP + fresh routes.
+# v4 fixes:
+#   1. WAN health proof before awg work: WAN address + gateway ping, or direct
+#      internet ping bound to the WAN device. If WAN is dead, renew it
+#      (ifdown/ifup wan, then network restart) - the part reboot used to do.
+#   2. Stale endpoint host-route deleted and re-added via the CURRENT gateway;
+#      conntrack UDP entries to the endpoint flushed when the tool exists.
+#   3. Listen-port rotation starts at attempt 3 (was 4).
+#   4. procd respawn loop service in addition to cron, so a dead crond cannot
+#      wedge recovery forever.
+#   5. Last resort, replicating his manual fix: WAN internet proven OK but
+#      VPN still dead after 3 consecutive failed runs and uptime > 15 min ->
+#      one auto-reboot, at most once per 12 h (persistent timestamp).
+# v3 - power-restore proof.
 # v2 failure 2026-12-30 (real power return, after simulated ifdown test passed):
 #   Router sent valid handshake initiations every ~5s, SG server received them
 #   and sent responses (tcpdump + amneziawg-go debug log), but handshake never
@@ -25,6 +45,8 @@ CACHE_IP=/etc/kbko-awg-endpoint-ip
 CACHE_HOST=/etc/kbko-awg-endpoint-host
 DNS_IP=1.1.1.1
 NTP_IPS="162.159.200.1 216.239.35.0"
+FAIL_COUNT=/tmp/kbko-awg-fail-count
+LAST_REBOOT=/etc/kbko-awg-last-reboot
 
 log() { logger -t kbko-awg-watchdog "$*" 2>/dev/null; echo "[kbko-awg-watchdog] $*"; }
 is_ip() { case "$1" in ''|*[!0-9.]*) return 1;; *.*.*.*) return 0;; *) return 1;; esac; }
@@ -71,8 +93,27 @@ case "$ACTION" in ifup|ifupdate) ;; *) exit 0;; esac
 HOT
 		chmod 755 /etc/hotplug.d/iface/98-kbko-awg-recover
 	fi
+	# procd respawn loop: recovery must not depend on crond alone (v4)
+	if [ ! -f /etc/init.d/kbko-awg-watchdog ]; then
+		cat > /etc/init.d/kbko-awg-watchdog <<'INIT'
+#!/bin/sh /etc/rc.common
+START=99
+USE_PROCD=1
+start_service() {
+	procd_open_instance
+	procd_set_param command /bin/sh -c 'while true; do /usr/sbin/kbko-awg-watchdog; sleep 120; done'
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+}
+INIT
+		chmod 755 /etc/init.d/kbko-awg-watchdog
+		/etc/init.d/kbko-awg-watchdog enable >/dev/null 2>&1 || true
+		/etc/init.d/kbko-awg-watchdog start >/dev/null 2>&1 || true
+	fi
 	for f in /usr/sbin/kbko-awg-watchdog /etc/crontabs/root /etc/rc.local \
-		/etc/hotplug.d/iface/98-kbko-awg-recover "$CACHE_IP" "$CACHE_HOST"; do
+		/etc/hotplug.d/iface/98-kbko-awg-recover \
+		/etc/init.d/kbko-awg-watchdog "$LAST_REBOOT" \
+		"$CACHE_IP" "$CACHE_HOST"; do
 		grep -qx "$f" /etc/sysupgrade.conf 2>/dev/null || echo "$f" >> /etc/sysupgrade.conf
 	done
 	/etc/init.d/cron enable >/dev/null 2>&1 || true
@@ -100,6 +141,7 @@ if handshake_fresh && clock_sane; then
 		h=$(uci -q get "network.$p.endpoint_host" || true)
 		is_ip "$h" && echo "$h" > "$CACHE_IP"
 	done
+	rm -f "$FAIL_COUNT"
 	exit 0
 fi
 
@@ -117,6 +159,39 @@ get_wan() {
 host_route() {
 	is_ip "$1" && [ -n "$wan_gw" ] && [ -n "$wan_dev" ] && \
 		ip route replace "$1/32" via "$wan_gw" dev "$wan_dev" 2>/dev/null
+}
+
+# v4: prove the WAN itself works, not just that a lease exists. After the
+# upstream ZTE dies for hours, the Archer can keep a stale lease/gateway and
+# awg packets never leave the house (0 UDP seen at SG, 2027-01-01).
+wan_internet_ok() {
+	get_wan || return 1
+	ip -4 addr show dev "$wan_dev" 2>/dev/null | grep -q 'inet ' || return 1
+	host_route 1.1.1.1; host_route 8.8.8.8
+	ping -I "$wan_dev" -c 2 -W 2 1.1.1.1 >/dev/null 2>&1 && return 0
+	ping -I "$wan_dev" -c 2 -W 2 8.8.8.8 >/dev/null 2>&1 && return 0
+	# gateway answering means the upstream link is alive even if ICMP out is filtered
+	ping -I "$wan_dev" -c 2 -W 2 "$wan_gw" >/dev/null 2>&1 && return 0
+	return 1
+}
+renew_wan() { # $1=hard(0/1)
+	if [ "$1" = 1 ]; then
+		log "WAN dead after renew, restarting network service"
+		/etc/init.d/network restart >/dev/null 2>&1 || true
+	else
+		log "WAN unhealthy (stale lease/gateway?), renewing WAN DHCP"
+		ifdown wan >/dev/null 2>&1 || true
+		sleep 3
+		ifup wan >/dev/null 2>&1 || true
+	fi
+	# wait for address + gateway, up to ~60s
+	i=0
+	while [ "$i" -lt 12 ]; do
+		sleep 5; i=$((i+1))
+		wan_internet_ok && { log "WAN healthy after renew (gw $wan_gw dev $wan_dev)"; return 0; }
+	done
+	log "WAN still unhealthy after renew"
+	return 1
 }
 
 sync_time() {
@@ -170,17 +245,33 @@ restart_iface() { # $1=rotate_port(0/1)
 	log "restarting $IFACE (new socket, endpoint pinned IP)"
 	ifdown "$IFACE" >/dev/null 2>&1 || true
 	sleep 3
+	# v4: drop any stale host-route/conntrack for the endpoint, re-add via
+	# the CURRENT gateway (old gateway after upstream reboot = blackhole)
+	is_ip "$ep" && ip route del "$ep/32" >/dev/null 2>&1 || true
+	if is_ip "$ep" && command -v conntrack >/dev/null 2>&1; then
+		conntrack -D -p udp -d "$ep" >/dev/null 2>&1 || true
+	fi
 	get_wan && host_route "$ep"
 	ifup "$IFACE" >/dev/null 2>&1 || true
 	sleep 2
 	get_wan && host_route "$ep"
 }
 
+# v4: fix the WAN first - restarting awg into a dead WAN never recovers.
+# This is the step a manual Archer reboot was silently doing (fresh DHCP).
+if ! wan_internet_ok; then
+	renew_wan 0 || renew_wan 1 || true
+fi
+
 attempt=1
 while [ "$attempt" -le 6 ]; do
 	if ! get_wan; then
 		log "attempt $attempt: WAN not ready yet, waiting"
 		sleep 20; attempt=$((attempt+1)); continue
+	fi
+	# upstream may have come back mid-run with a new gateway: re-prove WAN
+	if [ "$attempt" = 3 ] && ! wan_internet_ok; then
+		renew_wan 0 || true
 	fi
 	log "attempt $attempt: WAN gw $wan_gw dev $wan_dev"
 	sync_time
@@ -212,7 +303,7 @@ while [ "$attempt" -le 6 ]; do
 				$TOOL set "$IFACE" peer "$pub" endpoint "$ep_ip:$port" \
 					persistent-keepalive 25 2>/dev/null || true
 		done
-	elif [ "$attempt" -ge 4 ]; then
+	elif [ "$attempt" -ge 3 ]; then
 		restart_iface 1
 	else
 		# KEY v3 escalation: full restart breaks stale NAT/conntrack mapping
@@ -229,6 +320,7 @@ while [ "$attempt" -le 6 ]; do
 			ip route show default 2>/dev/null | grep -q "dev $IFACE" || \
 				ip route replace default dev "$IFACE" 2>/dev/null || true
 			log "$IFACE recovered attempt $attempt: handshake fresh + data (rx $rx_before->$rx_after)"
+			rm -f "$FAIL_COUNT"
 			exit 0
 		fi
 		log "handshake fresh but no data yet, retrying"
@@ -239,4 +331,24 @@ while [ "$attempt" -le 6 ]; do
 	sleep 8
 done
 log "$IFACE not recovered after 6 attempts (WAN/line/server down?)"
+
+# v4 last resort = his manual fix, automated with hard guards:
+# WAN internet proven OK + VPN dead 3 runs in a row + uptime > 15 min +
+# no auto-reboot in the last 12 h -> reboot once. Never reboot when the
+# WAN/line itself is down (reboot cannot fix a dead line, only loop).
+fails=$(cat "$FAIL_COUNT" 2>/dev/null || echo 0)
+case "$fails" in ''|*[!0-9]*) fails=0;; esac
+fails=$((fails+1)); echo "$fails" > "$FAIL_COUNT"
+uptime_s=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
+last_reboot=$(cat "$LAST_REBOOT" 2>/dev/null || echo 0)
+case "$last_reboot" in ''|*[!0-9]*) last_reboot=0;; esac
+now=$(date +%s)
+if [ "$fails" -ge 3 ] && [ "$uptime_s" -gt 900 ] && clock_sane && \
+   [ $((now - last_reboot)) -gt 43200 ] && wan_internet_ok; then
+	log "WAN ok but VPN dead $fails runs: auto-reboot (manual-reboot fix, 12h guard)"
+	echo "$now" > "$LAST_REBOOT"
+	rm -f "$FAIL_COUNT"
+	sync
+	reboot
+fi
 exit 1
