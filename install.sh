@@ -390,7 +390,13 @@ esac
 # ---------- awg watchdog (auto-restart stale tunnel) ----------
 cat > /usr/sbin/kbko-awg-watchdog <<'WATCHDOG'
 #!/bin/sh
-# KBKO AmneziaWG watchdog v4 - long upstream outage proof.
+# KBKO AmneziaWG watchdog v4.1 - unattended/travel proof.
+# v4.1 (2027-01-01, owner travelling): persistent fail-count in /etc (survives
+#   reboot/power loss), auto-reboot guard 12h->3h, lock stale 600s->1800s +
+#   heartbeat touch (long renew runs must not be lock-broken into concurrency),
+#   fail-count only increments when WAN internet is proven OK (a dead line
+#   must not pre-arm a reboot for the moment it returns), ARP flush on WAN
+#   renew, init service enable ensured every run.
 # v3 failure 2026-12-31/2027-01-01 (main ZTE router on powerbank died, power
 #   returned hours later): SG received ZERO UDP from home - packets never left
 #   the Archer. v3 only restarted the awg interface; it never checked whether
@@ -436,7 +442,7 @@ CACHE_IP=/etc/kbko-awg-endpoint-ip
 CACHE_HOST=/etc/kbko-awg-endpoint-host
 DNS_IP=1.1.1.1
 NTP_IPS="162.159.200.1 216.239.35.0"
-FAIL_COUNT=/tmp/kbko-awg-fail-count
+FAIL_COUNT=/etc/kbko-awg-fail-count
 LAST_REBOOT=/etc/kbko-awg-last-reboot
 
 log() { logger -t kbko-awg-watchdog "$*" 2>/dev/null; echo "[kbko-awg-watchdog] $*"; }
@@ -445,7 +451,7 @@ is_ip() { case "$1" in ''|*[!0-9.]*) return 1;; *.*.*.*) return 0;; *) return 1;
 # lock with stale breaking: a killed run must not wedge cron forever
 if ! mkdir "$LOCK" 2>/dev/null; then
 	now=$(date +%s); mtime=$(date -r "$LOCK" +%s 2>/dev/null || echo 0)
-	if [ $((now - mtime)) -gt 600 ]; then
+	if [ $((now - mtime)) -gt 1800 ]; then
 		rmdir "$LOCK" 2>/dev/null; mkdir "$LOCK" 2>/dev/null || exit 0
 	else
 		exit 0
@@ -501,9 +507,11 @@ INIT
 		/etc/init.d/kbko-awg-watchdog enable >/dev/null 2>&1 || true
 		/etc/init.d/kbko-awg-watchdog start >/dev/null 2>&1 || true
 	fi
+	[ -e /etc/rc.d/S99kbko-awg-watchdog ] || \
+		/etc/init.d/kbko-awg-watchdog enable >/dev/null 2>&1 || true
 	for f in /usr/sbin/kbko-awg-watchdog /etc/crontabs/root /etc/rc.local \
 		/etc/hotplug.d/iface/98-kbko-awg-recover \
-		/etc/init.d/kbko-awg-watchdog "$LAST_REBOOT" \
+		/etc/init.d/kbko-awg-watchdog "$LAST_REBOOT" "$FAIL_COUNT" \
 		"$CACHE_IP" "$CACHE_HOST"; do
 		grep -qx "$f" /etc/sysupgrade.conf 2>/dev/null || echo "$f" >> /etc/sysupgrade.conf
 	done
@@ -571,6 +579,7 @@ renew_wan() { # $1=hard(0/1)
 		/etc/init.d/network restart >/dev/null 2>&1 || true
 	else
 		log "WAN unhealthy (stale lease/gateway?), renewing WAN DHCP"
+		get_wan && ip neigh flush dev "$wan_dev" >/dev/null 2>&1 || true
 		ifdown wan >/dev/null 2>&1 || true
 		sleep 3
 		ifup wan >/dev/null 2>&1 || true
@@ -656,6 +665,7 @@ fi
 
 attempt=1
 while [ "$attempt" -le 6 ]; do
+	touch "$LOCK" 2>/dev/null || true
 	if ! get_wan; then
 		log "attempt $attempt: WAN not ready yet, waiting"
 		sleep 20; attempt=$((attempt+1)); continue
@@ -725,18 +735,20 @@ log "$IFACE not recovered after 6 attempts (WAN/line/server down?)"
 
 # v4 last resort = his manual fix, automated with hard guards:
 # WAN internet proven OK + VPN dead 3 runs in a row + uptime > 15 min +
-# no auto-reboot in the last 12 h -> reboot once. Never reboot when the
+# no auto-reboot in the last 3 h -> reboot once. Never reboot when the
 # WAN/line itself is down (reboot cannot fix a dead line, only loop).
 fails=$(cat "$FAIL_COUNT" 2>/dev/null || echo 0)
 case "$fails" in ''|*[!0-9]*) fails=0;; esac
-fails=$((fails+1)); echo "$fails" > "$FAIL_COUNT"
+# only count failures where the WAN itself is proven OK: a dead line must not
+# pre-arm an auto-reboot for the moment it comes back
+if wan_internet_ok; then fails=$((fails+1)); echo "$fails" > "$FAIL_COUNT"; fi
 uptime_s=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
 last_reboot=$(cat "$LAST_REBOOT" 2>/dev/null || echo 0)
 case "$last_reboot" in ''|*[!0-9]*) last_reboot=0;; esac
 now=$(date +%s)
 if [ "$fails" -ge 3 ] && [ "$uptime_s" -gt 900 ] && clock_sane && \
-   [ $((now - last_reboot)) -gt 43200 ] && wan_internet_ok; then
-	log "WAN ok but VPN dead $fails runs: auto-reboot (manual-reboot fix, 12h guard)"
+   [ $((now - last_reboot)) -gt 10800 ] && wan_internet_ok; then
+	log "WAN ok but VPN dead $fails runs: auto-reboot (manual-reboot fix, 3h guard)"
 	echo "$now" > "$LAST_REBOOT"
 	rm -f "$FAIL_COUNT"
 	sync
@@ -761,7 +773,7 @@ fi
 /etc/init.d/cron restart >/dev/null 2>&1 || true
 for f in /usr/sbin/kbko-awg-watchdog /etc/crontabs/root /etc/rc.local \
 	/etc/hotplug.d/iface/98-kbko-awg-recover /etc/init.d/kbko-awg-watchdog \
-	/etc/kbko-awg-last-reboot /etc/kbko-awg-endpoint-ip \
+	/etc/kbko-awg-last-reboot /etc/kbko-awg-fail-count /etc/kbko-awg-endpoint-ip \
 	/etc/kbko-awg-endpoint-host; do
 	grep -qx "$f" /etc/sysupgrade.conf 2>/dev/null || echo "$f" >> /etc/sysupgrade.conf
 done
